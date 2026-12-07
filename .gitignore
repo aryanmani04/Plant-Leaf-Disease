@@ -1,0 +1,30 @@
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Large raw datasets (users download PlantVillage separately)
+data/raw/PlantVillage/*
+!data/raw/PlantVillage/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Generated temporary outputs (keep directory markers)
+outputs/processed_images/*.png
+outputs/processed_images/*.jpg
+outputs/reports/*.csv
+outputs/reports/*.json
+outputs/reports/*.html
+outputs/evaluation/*.csv

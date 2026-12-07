@@ -1,0 +1,778 @@
+"""
+Stages 2 & 3 — Leaf Foreground Extraction and Lesion Spot Segmentation.
+
+This module contains two major classical Digital Image Processing stages:
+
+1. Leaf Foreground Extraction (HSV color space):
+   Separates the COMPLETE leaf (including green, yellow, and brown diseased
+   tissue) from the background using configurable HSV thresholding,
+   morphological closing (7x7), morphological opening (7x7), and largest
+   external contour extraction.
+
+2. Lesion / Diseased Spot Segmentation (CIE LAB color space):
+   Detects chlorotic (yellow) and necrotic (brown/dark) regions strictly
+   inside the extracted leaf mask using:
+   - Method 1: Fixed thresholding on a* and b* channels
+   - Method 2: Otsu automatic thresholding on a* and b* channels
+   - Method 3: K-Means clustering (k=3) on LAB color features
+   Followed by morphological opening (3x3), minimum component area filtering,
+   and a final bitwise AND restriction to the leaf mask.
+
+Also includes experimental RGB and HSV lesion segmentation helpers used by
+Experiment 1 (color-space comparison).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+from sklearn.cluster import KMeans
+
+from src.config import HSVLeafConfig, LesionSegmentationConfig
+
+
+@dataclass
+class LeafSegmentationResult:
+    """Stores intermediate and final outputs from leaf foreground extraction."""
+
+    hsv_image: np.ndarray           # Enhanced image converted to HSV color space
+    raw_hsv_mask: np.ndarray        # Binary mask immediately after HSV inRange thresholding
+    closed_mask: np.ndarray         # Mask after morphological closing (fills small holes)
+    opened_mask: np.ndarray         # Mask after morphological opening (removes tiny noise)
+    leaf_mask: np.ndarray           # Final filled binary mask from the largest valid contour (0 or 255)
+    leaf_detected: bool             # True if a valid leaf contour was found
+    contour_count: int              # Total number of external contours found
+    largest_contour_area: int       # Pixel area of the selected leaf contour
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ClusterInfo:
+    """Summary statistics for a single K-Means color cluster inside the leaf."""
+
+    cluster_id: int
+    pixel_count: int
+    leaf_percentage: float
+    mean_l: float
+    mean_a: float
+    mean_b: float
+    selected_as_lesion: bool
+
+
+@dataclass
+class KMeansSegmentationResult:
+    """Outputs produced when K-Means clustering is executed on leaf pixels."""
+
+    label_map: np.ndarray                       # 2D int array: -1 = background, 0..k-1 = cluster ID
+    cluster_masks: dict[int, np.ndarray]        # Individual 0/255 binary mask for each cluster
+    cluster_stats: list[ClusterInfo]            # Mean LAB values and area for each cluster
+    selected_clusters: list[int]                # Cluster IDs chosen as diseased tissue
+    raw_kmeans_mask: np.ndarray                 # Unrefined binary mask of selected clusters
+    refined_kmeans_mask: np.ndarray             # Morphologically cleaned & leaf-restricted K-Means mask
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LesionSegmentationResult:
+    """Stores all intermediate and final masks from lesion segmentation.
+
+    Every intermediate mask is stored separately (never overwritten) so the
+    dashboard and experimental scripts can inspect and compare each stage.
+    """
+
+    lab_image: np.ndarray
+    l_channel: np.ndarray
+    a_channel: np.ndarray
+    b_channel: np.ndarray
+
+    # Separate candidate masks from the a* and b* channels
+    a_mask: np.ndarray
+    b_mask: np.ndarray
+    a_threshold_used: float
+    b_threshold_used: float
+
+    # Combined candidate mask before morphological cleanup (restricted to leaf)
+    combined_candidate_mask: np.ndarray
+
+    # Method-specific refined masks
+    fixed_mask: np.ndarray | None
+    otsu_mask: np.ndarray | None
+    kmeans_result: KMeansSegmentationResult | None
+
+    # Active final binary lesion mask (strictly 0 or 255, strictly inside leaf_mask)
+    final_lesion_mask: np.ndarray
+    method_used: str
+    warnings: list[str] = field(default_factory=list)
+
+
+# =============================================================================
+# STAGE 2: LEAF FOREGROUND EXTRACTION (HSV + MORPHOLOGY + LARGEST CONTOUR)
+# =============================================================================
+
+
+def extract_leaf_mask(
+    enhanced_bgr: np.ndarray,
+    config: HSVLeafConfig | None = None,
+) -> LeafSegmentationResult:
+    """Extract a clean binary mask of the COMPLETE leaf from the enhanced BGR image.
+
+    Why we use HSV color space here:
+    HSV separates pure color (Hue) from color richness (Saturation) and
+    brightness (Value). This makes it much easier to separate plant foliage
+    (green, yellow, brown) from gray, white, black, or neutral backgrounds
+    than using raw RGB thresholds.
+    """
+    cfg = config if config is not None else HSVLeafConfig()
+    cfg.validate()
+
+    warnings: list[str] = []
+    height, width = enhanced_bgr.shape[:2]
+
+    # Step 1: Convert enhanced BGR image into HSV color space.
+    # OpenCV HSV channel ranges: H in [0, 179], S in [0, 255], V in [0, 255].
+    hsv_image = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2HSV)
+
+    # Step 2: Threshold pixels whose HSV values fall within the primary vegetation range.
+    # cv2.inRange outputs 255 (white) for pixels inside [lower, upper] and 0 (black) otherwise.
+    primary_lower = np.array([cfg.hue_min, cfg.sat_min, cfg.val_min], dtype=np.uint8)
+    primary_upper = np.array([cfg.hue_max, cfg.sat_max, cfg.val_max], dtype=np.uint8)
+    raw_hsv_mask = cv2.inRange(hsv_image, primary_lower, primary_upper)
+
+    # Optional secondary range for brown/reddish necrotic areas so diseased leaf
+    # borders are retained as part of the complete leaf foreground.
+    if cfg.use_discolored_range:
+        discolored_lower = np.array(
+            [cfg.discolored_hue_min, cfg.discolored_sat_min, cfg.discolored_val_min],
+            dtype=np.uint8,
+        )
+        discolored_upper = np.array(
+            [cfg.discolored_hue_max, cfg.discolored_sat_max, cfg.discolored_val_max],
+            dtype=np.uint8,
+        )
+        discolored_mask = cv2.inRange(hsv_image, discolored_lower, discolored_upper)
+        # Combine primary and discolored masks using pixel-wise logical OR
+        raw_hsv_mask = cv2.bitwise_or(raw_hsv_mask, discolored_mask)
+
+    # Step 3: Create an elliptical structuring element (default 7 x 7) for morphology.
+    # An ellipse matches natural curved leaf edges better than a sharp square.
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (cfg.morph_kernel_size, cfg.morph_kernel_size),
+    )
+
+    # Step 4a: Morphological CLOSING (dilation followed by erosion).
+    # Purpose: Fills small dark holes inside the leaf (such as tiny dark spots or
+    # specular reflections) and connects slightly separated leaf fragments.
+    closed_mask = cv2.morphologyEx(raw_hsv_mask, cv2.MORPH_CLOSE, kernel)
+
+    # Step 4b: Morphological OPENING (erosion followed by dilation).
+    # Purpose: Removes small isolated white speckles in the background without
+    # significantly shrinking the main leaf body.
+    opened_mask = cv2.morphologyEx(closed_mask, cv2.MORPH_OPEN, kernel)
+
+    # Step 5: Find external contours of all foreground blobs.
+    # RETR_EXTERNAL retrieves only outer boundaries (ignoring holes inside the leaf).
+    contours, _ = cv2.findContours(opened_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    leaf_mask = np.zeros((height, width), dtype=np.uint8)
+
+    if not contours:
+        warnings.append(
+            "No leaf foreground was detected with the current HSV thresholds. "
+            "Try widening the Hue, Saturation, or Value sliders."
+        )
+        return LeafSegmentationResult(
+            hsv_image=hsv_image,
+            raw_hsv_mask=raw_hsv_mask,
+            closed_mask=closed_mask,
+            opened_mask=opened_mask,
+            leaf_mask=leaf_mask,
+            leaf_detected=False,
+            contour_count=0,
+            largest_contour_area=0,
+            warnings=warnings,
+        )
+
+    # Sort contours from largest area to smallest area
+    sorted_contours = sorted(contours, key=cv2.contourArea, reverse=True)
+    largest_contour = sorted_contours[0]
+    largest_area = int(round(cv2.contourArea(largest_contour)))
+
+    # Check if the largest detected object is too small to be a real leaf
+    if largest_area < cfg.min_leaf_area_pixels:
+        warnings.append(
+            f"Detected foreground region is very small ({largest_area} pixels, "
+            f"minimum required is {cfg.min_leaf_area_pixels} pixels). "
+            "Leaf extraction may have failed—please adjust HSV thresholds."
+        )
+        return LeafSegmentationResult(
+            hsv_image=hsv_image,
+            raw_hsv_mask=raw_hsv_mask,
+            closed_mask=closed_mask,
+            opened_mask=opened_mask,
+            leaf_mask=leaf_mask,
+            leaf_detected=False,
+            contour_count=len(contours),
+            largest_contour_area=largest_area,
+            warnings=warnings,
+        )
+
+    # Warn if there are multiple large disconnected leaf-like regions
+    significant_others = [
+        c for c in sorted_contours[1:]
+        if cv2.contourArea(c) >= max(cfg.min_leaf_area_pixels, 0.15 * largest_area)
+    ]
+    if significant_others:
+        warnings.append(
+            f"Detected {len(significant_others) + 1} sizable disconnected foreground objects. "
+            "Only the largest contour was kept as the primary leaf mask."
+        )
+
+    # Draw the largest contour as a completely filled white (255) region.
+    # Filling the outer contour ensures dark necrotic spots inside the leaf
+    # remain part of total leaf area.
+    cv2.drawContours(leaf_mask, [largest_contour], contourIdx=-1, color=255, thickness=cv2.FILLED)
+    actual_leaf_pixels = int(np.count_nonzero(leaf_mask))
+
+    return LeafSegmentationResult(
+        hsv_image=hsv_image,
+        raw_hsv_mask=raw_hsv_mask,
+        closed_mask=closed_mask,
+        opened_mask=opened_mask,
+        leaf_mask=leaf_mask,
+        leaf_detected=actual_leaf_pixels >= cfg.min_leaf_area_pixels,
+        contour_count=len(contours),
+        largest_contour_area=actual_leaf_pixels,
+        warnings=warnings,
+    )
+
+
+# =============================================================================
+# STAGE 3: LESION / DISEASED SPOT SEGMENTATION (CIE LAB)
+# =============================================================================
+
+
+def _apply_directional_threshold(
+    channel: np.ndarray,
+    threshold_value: float,
+    direction: str,
+) -> np.ndarray:
+    """Apply a binary threshold either above (> T) or below (< T) a given value."""
+    flag = cv2.THRESH_BINARY if direction == "above" else cv2.THRESH_BINARY_INV
+    _, binary_mask = cv2.threshold(channel, threshold_value, 255, flag)
+    return binary_mask.astype(np.uint8)
+
+
+def compute_fixed_channel_mask(
+    channel: np.ndarray,
+    leaf_mask: np.ndarray,
+    threshold_value: int,
+    direction: str = "above",
+) -> tuple[np.ndarray, float]:
+    """Threshold a single LAB channel using a user-supplied fixed threshold value.
+
+    The result is restricted to pixels inside leaf_mask using bitwise AND so
+    background pixels are never treated as lesions.
+    """
+    raw_mask = _apply_directional_threshold(channel, float(threshold_value), direction)
+    masked = cv2.bitwise_and(raw_mask, leaf_mask)
+    return masked, float(threshold_value)
+
+
+def compute_otsu_channel_mask(
+    channel: np.ndarray,
+    leaf_mask: np.ndarray,
+    direction: str = "above",
+    min_std: float = 6.5,
+) -> tuple[np.ndarray, float]:
+    """Compute an automatic Otsu threshold strictly over pixels inside leaf_mask.
+
+    Why we compute Otsu on leaf pixels instead of the entire 512 x 512 frame:
+    If the background is dark or white, computing Otsu on the whole image
+    usually chooses a threshold that separates the leaf from the background
+    rather than separating diseased spots from healthy green leaf tissue.
+
+    Why we check `min_std` (Otsu's Bimodality Assumption):
+    Otsu's method assumes the histogram contains TWO distinct peaks (healthy
+    tissue vs. diseased spots). On a completely healthy leaf—or in the b*
+    channel when a leaf has only dark brown spots and no yellow chlorosis—the
+    channel values inside the leaf form a single narrow peak (low standard
+    deviation). Checking `std < min_std` prevents Otsu from arbitrarily
+    splitting a single healthy green peak in half.
+    """
+    leaf_pixels = channel[leaf_mask > 0]
+    if leaf_pixels.size == 0:
+        return np.zeros_like(channel, dtype=np.uint8), 0.0
+
+    # If all leaf pixels are identical or nearly uniform (unimodal), skip splitting
+    if int(leaf_pixels.min()) == int(leaf_pixels.max()) or float(np.std(leaf_pixels)) < min_std:
+        return np.zeros_like(channel, dtype=np.uint8), float(np.mean(leaf_pixels))
+
+    # OpenCV's Otsu implementation requires a 2D uint8 array (N x 1 works directly).
+    leaf_column = leaf_pixels.reshape(-1, 1).astype(np.uint8)
+    otsu_thresh, _ = cv2.threshold(
+        leaf_column,
+        0,
+        255,
+        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+    )
+
+    raw_mask = _apply_directional_threshold(channel, float(otsu_thresh), direction)
+    masked = cv2.bitwise_and(raw_mask, leaf_mask)
+    return masked, float(otsu_thresh)
+
+
+def combine_channel_masks(
+    a_mask: np.ndarray,
+    b_mask: np.ndarray,
+    leaf_mask: np.ndarray,
+    combine_mode: str = "or",
+) -> np.ndarray:
+    """Combine a* and b* candidate masks and restrict the result to leaf_mask.
+
+    - "or":     Pixel is a candidate lesion if flagged by a* OR b*.
+    - "and":    Pixel is a candidate lesion only if flagged by BOTH a* AND b*.
+    - "a_only": Use only the a* channel mask (highlights red/brown necrosis).
+    - "b_only": Use only the b* channel mask (highlights yellow chlorosis).
+    """
+    if combine_mode == "or":
+        combined = cv2.bitwise_or(a_mask, b_mask)
+    elif combine_mode == "and":
+        combined = cv2.bitwise_and(a_mask, b_mask)
+    elif combine_mode == "a_only":
+        combined = a_mask.copy()
+    elif combine_mode == "b_only":
+        combined = b_mask.copy()
+    else:
+        raise ValueError(f"Unsupported combine_mode: {combine_mode}")
+
+    # Restrict candidate lesions strictly to the extracted leaf boundary
+    return cv2.bitwise_and(combined, leaf_mask)
+
+
+def filter_small_components(binary_mask: np.ndarray, min_area: int) -> np.ndarray:
+    """Remove connected foreground components smaller than min_area pixels.
+
+    Uses OpenCV connectedComponentsWithStats so tiny dust/noise speckles are
+    filtered out while preserving real lesion spots >= min_area pixels.
+    """
+    if min_area <= 0 or np.count_nonzero(binary_mask) == 0:
+        return binary_mask.copy()
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        binary_mask,
+        connectivity=8,
+    )
+    filtered = np.zeros_like(binary_mask, dtype=np.uint8)
+
+    # Label 0 is always the background; iterate over foreground labels 1..num_labels-1
+    for label_id in range(1, num_labels):
+        area = int(stats[label_id, cv2.CC_STAT_AREA])
+        if area >= min_area:
+            filtered[labels == label_id] = 255
+
+    return filtered
+
+
+def refine_lesion_mask(
+    candidate_mask: np.ndarray,
+    leaf_mask: np.ndarray,
+    morph_kernel_size: int = 3,
+    min_lesion_area: int = 20,
+) -> np.ndarray:
+    """Refine a candidate lesion mask using morphological opening and area filtering.
+
+    Steps:
+    1. Morphological opening (default 3 x 3 ellipse) removes isolated pinpoint noise.
+    2. Minimum component area filtering discards tiny stray specks.
+    3. Final bitwise AND with leaf_mask guarantees no lesion pixel lies outside the leaf.
+    """
+    if np.count_nonzero(candidate_mask) == 0 or np.count_nonzero(leaf_mask) == 0:
+        return np.zeros_like(leaf_mask, dtype=np.uint8)
+
+    if morph_kernel_size > 1:
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (morph_kernel_size, morph_kernel_size),
+        )
+        opened = cv2.morphologyEx(candidate_mask, cv2.MORPH_OPEN, kernel)
+    else:
+        opened = candidate_mask.copy()
+
+    filtered = filter_small_components(opened, min_lesion_area)
+
+    # Final boundary safeguard: ensure zero lesion pixels exist outside leaf_mask
+    final_mask = cv2.bitwise_and(filtered, leaf_mask)
+    return final_mask.astype(np.uint8)
+
+
+def segment_lesions_kmeans(
+    lab_image: np.ndarray,
+    leaf_mask: np.ndarray,
+    config: LesionSegmentationConfig,
+) -> KMeansSegmentationResult:
+    """Segment leaf pixels into k color clusters using classical K-Means clustering.
+
+    Why K-Means runs ONLY on leaf pixels:
+    If background pixels were included, one or more of the k=3 clusters would
+    be wasted representing the background instead of separating healthy leaf
+    tissue from chlorotic/necrotic lesions.
+
+    Feature configuration:
+    - "ab"  (default): clusters using [a*, b*] color channels only, reducing
+      sensitivity to brightness/shadow variations across the leaf.
+    - "lab": clusters using [L*, a*, b*], which can help when lesions are much
+      darker than healthy tissue (deep dark necrosis).
+
+    Documented Automatic Cluster Selection Strategy ("auto" mode):
+    K-Means is unsupervised—it does not inherently know which cluster is
+    "healthy" and which is "diseased". Our deterministic heuristic:
+    1. Compute the mean (L*, a*, b*) of every cluster.
+    2. Identify the greenest cluster (lowest mean a*) as the healthy anchor,
+       since green chlorophyll has low a* values in CIE LAB (< 128 in OpenCV).
+    3. Flag a cluster as candidate lesion if:
+       - Its mean a* is strongly shifted toward red/brown compared to the
+         healthy anchor (mean_a >= healthy_mean_a + 12) OR mean_a >= 128, OR
+       - Its mean b* is strongly shifted toward yellow (mean_b >= healthy_mean_b + 18)
+         while also being less green than the healthy anchor (mean_a >= healthy_mean_a + 4).
+    Users can always switch to "manual" mode in the UI to pick exact cluster IDs.
+    """
+    height, width = leaf_mask.shape[:2]
+    empty_mask = np.zeros((height, width), dtype=np.uint8)
+    label_map = np.full((height, width), -1, dtype=np.int32)
+    warnings: list[str] = []
+
+    leaf_coords = np.where(leaf_mask > 0)
+    num_leaf_pixels = leaf_coords[0].size
+
+    if num_leaf_pixels < config.kmeans_k:
+        warnings.append(
+            f"Insufficient leaf pixels ({num_leaf_pixels}) for K-Means with k={config.kmeans_k}."
+        )
+        return KMeansSegmentationResult(
+            label_map=label_map,
+            cluster_masks={},
+            cluster_stats=[],
+            selected_clusters=[],
+            raw_kmeans_mask=empty_mask,
+            refined_kmeans_mask=empty_mask.copy(),
+            warnings=warnings,
+        )
+
+    # Extract LAB values for leaf pixels only
+    leaf_lab = lab_image[leaf_coords].astype(np.float32)  # shape (N, 3): L, a*, b*
+    if config.kmeans_features == "ab":
+        features = leaf_lab[:, 1:3]  # Use a* and b* channels
+    else:
+        features = leaf_lab          # Use L*, a*, and b* channels
+
+    # Guard against uniform leaf regions with fewer unique color rows than k
+    unique_rows = np.unique(features, axis=0)
+    if unique_rows.shape[0] < config.kmeans_k:
+        warnings.append(
+            f"Leaf contains fewer unique color values ({unique_rows.shape[0]}) than "
+            f"k={config.kmeans_k}. K-Means clustering skipped."
+        )
+        return KMeansSegmentationResult(
+            label_map=label_map,
+            cluster_masks={},
+            cluster_stats=[],
+            selected_clusters=[],
+            raw_kmeans_mask=empty_mask,
+            refined_kmeans_mask=empty_mask.copy(),
+            warnings=warnings,
+        )
+
+    # Fit deterministic K-Means with a fixed random_state so results are repeatable
+    kmeans = KMeans(
+        n_clusters=config.kmeans_k,
+        random_state=config.kmeans_random_state,
+        n_init=10,
+    )
+    raw_labels = kmeans.fit_predict(features)
+
+    # Sort cluster IDs consistently by ascending mean a* (0 = greenest, k-1 = reddest/brownest)
+    # so cluster numbering is intuitive and stable for students and manual selection!
+    raw_mean_a = [
+        float(np.mean(leaf_lab[raw_labels == cid, 1]))
+        for cid in range(config.kmeans_k)
+    ]
+    sorted_old_ids = np.argsort(raw_mean_a)
+    remap = {int(old_id): new_id for new_id, old_id in enumerate(sorted_old_ids)}
+    ordered_labels = np.array([remap[int(lbl)] for lbl in raw_labels], dtype=np.int32)
+
+    # Map cluster IDs back onto the 2D image grid
+    label_map[leaf_coords] = ordered_labels
+
+    # Compute cluster statistics and individual binary masks
+    cluster_masks: dict[int, np.ndarray] = {}
+    temp_stats: list[dict[str, float | int]] = []
+    for cid in range(config.kmeans_k):
+        mask_c = np.zeros((height, width), dtype=np.uint8)
+        mask_c[label_map == cid] = 255
+        cluster_masks[cid] = mask_c
+
+        pixels_c = leaf_lab[ordered_labels == cid]
+        count_c = int(pixels_c.shape[0])
+        temp_stats.append(
+            {
+                "cluster_id": cid,
+                "pixel_count": count_c,
+                "leaf_percentage": (count_c / num_leaf_pixels) * 100.0,
+                "mean_l": float(np.mean(pixels_c[:, 0])) if count_c > 0 else 0.0,
+                "mean_a": float(np.mean(pixels_c[:, 1])) if count_c > 0 else 0.0,
+                "mean_b": float(np.mean(pixels_c[:, 2])) if count_c > 0 else 0.0,
+            }
+        )
+
+    # Choose which cluster(s) represent diseased lesions
+    selected_clusters: list[int] = []
+    if config.kmeans_cluster_mode == "manual":
+        selected_clusters = sorted(set(config.kmeans_manual_clusters))
+    else:
+        # Cluster 0 has the lowest mean a* (greenest healthy reference)
+        healthy_a = float(temp_stats[0]["mean_a"])
+        healthy_b = float(temp_stats[0]["mean_b"])
+
+        for stat in temp_stats[1:]:
+            cid = int(stat["cluster_id"])
+            c_a = float(stat["mean_a"])
+            c_b = float(stat["mean_b"])
+
+            is_necrotic_shift = (c_a >= healthy_a + 12.0) or (c_a >= 128.0)
+            is_chlorotic_shift = (c_b >= healthy_b + 18.0) and (c_a >= healthy_a + 4.0)
+
+            if is_necrotic_shift or is_chlorotic_shift:
+                selected_clusters.append(cid)
+
+        if not selected_clusters:
+            warnings.append(
+                "K-Means automatic selection found no strongly discolored cluster "
+                "(the leaf may be healthy or have subtle lesions). You can switch to "
+                "Manual cluster selection to inspect individual clusters."
+            )
+
+    cluster_stats = [
+        ClusterInfo(
+            cluster_id=int(s["cluster_id"]),
+            pixel_count=int(s["pixel_count"]),
+            leaf_percentage=round(float(s["leaf_percentage"]), 2),
+            mean_l=round(float(s["mean_l"]), 2),
+            mean_a=round(float(s["mean_a"]), 2),
+            mean_b=round(float(s["mean_b"]), 2),
+            selected_as_lesion=int(s["cluster_id"]) in selected_clusters,
+        )
+        for s in temp_stats
+    ]
+
+    # Combine all selected clusters into a single binary mask
+    raw_kmeans_mask = np.zeros((height, width), dtype=np.uint8)
+    for cid in selected_clusters:
+        if cid in cluster_masks:
+            raw_kmeans_mask = cv2.bitwise_or(raw_kmeans_mask, cluster_masks[cid])
+
+    refined_kmeans_mask = refine_lesion_mask(
+        raw_kmeans_mask,
+        leaf_mask,
+        morph_kernel_size=config.morph_kernel_size,
+        min_lesion_area=config.min_lesion_area,
+    )
+
+    return KMeansSegmentationResult(
+        label_map=label_map,
+        cluster_masks=cluster_masks,
+        cluster_stats=cluster_stats,
+        selected_clusters=selected_clusters,
+        raw_kmeans_mask=raw_kmeans_mask,
+        refined_kmeans_mask=refined_kmeans_mask,
+        warnings=warnings,
+    )
+
+
+def segment_lesions(
+    enhanced_bgr: np.ndarray,
+    leaf_mask: np.ndarray,
+    config: LesionSegmentationConfig | None = None,
+    compute_kmeans_comparison: bool = False,
+) -> LesionSegmentationResult:
+    """Run Stage 3 lesion segmentation in CIE LAB color space.
+
+    Always preserves intermediate a*, b*, combined, Otsu/Fixed, and K-Means
+    masks separately without overwriting earlier results.
+    """
+    cfg = config if config is not None else LesionSegmentationConfig()
+    cfg.validate()
+
+    warnings: list[str] = []
+
+    # Step 1: Convert enhanced BGR image to CIE LAB and split into L*, a*, b*
+    lab_image = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab_image)
+
+    empty = np.zeros_like(leaf_mask, dtype=np.uint8)
+    leaf_pixel_count = int(np.count_nonzero(leaf_mask))
+
+    if leaf_pixel_count == 0:
+        warnings.append("Leaf mask is empty; lesion segmentation was skipped.")
+        return LesionSegmentationResult(
+            lab_image=lab_image,
+            l_channel=l_channel,
+            a_channel=a_channel,
+            b_channel=b_channel,
+            a_mask=empty.copy(),
+            b_mask=empty.copy(),
+            a_threshold_used=0.0,
+            b_threshold_used=0.0,
+            combined_candidate_mask=empty.copy(),
+            fixed_mask=None,
+            otsu_mask=None,
+            kmeans_result=None,
+            final_lesion_mask=empty.copy(),
+            method_used=cfg.method,
+            warnings=warnings,
+        )
+
+    # Always compute the channel-based masks (either Otsu or Fixed) so users
+    # can inspect individual a* and b* masks in the dashboard.
+    fixed_mask: np.ndarray | None = None
+    otsu_mask: np.ndarray | None = None
+    kmeans_result: KMeansSegmentationResult | None = None
+
+    if cfg.method == "fixed":
+        a_mask, a_thresh = compute_fixed_channel_mask(
+            a_channel, leaf_mask, cfg.a_threshold, cfg.a_direction
+        )
+        b_mask, b_thresh = compute_fixed_channel_mask(
+            b_channel, leaf_mask, cfg.b_threshold, cfg.b_direction
+        )
+        combined_candidate = combine_channel_masks(a_mask, b_mask, leaf_mask, cfg.combine_mode)
+        fixed_mask = refine_lesion_mask(
+            combined_candidate,
+            leaf_mask,
+            morph_kernel_size=cfg.morph_kernel_size,
+            min_lesion_area=cfg.min_lesion_area,
+        )
+        final_lesion_mask = fixed_mask.copy()
+    else:
+        # Compute Otsu masks (active when method == "otsu", and informative reference for kmeans)
+        a_mask, a_thresh = compute_otsu_channel_mask(
+            a_channel, leaf_mask, cfg.a_direction, min_std=cfg.otsu_min_std
+        )
+        b_mask, b_thresh = compute_otsu_channel_mask(
+            b_channel, leaf_mask, cfg.b_direction, min_std=cfg.otsu_min_std
+        )
+        combined_candidate = combine_channel_masks(a_mask, b_mask, leaf_mask, cfg.combine_mode)
+        otsu_mask = refine_lesion_mask(
+            combined_candidate,
+            leaf_mask,
+            morph_kernel_size=cfg.morph_kernel_size,
+            min_lesion_area=cfg.min_lesion_area,
+        )
+        final_lesion_mask = otsu_mask.copy()
+
+    # Run K-Means when explicitly selected OR when side-by-side comparison is requested
+    if cfg.method == "kmeans" or compute_kmeans_comparison:
+        kmeans_result = segment_lesions_kmeans(lab_image, leaf_mask, cfg)
+        warnings.extend(kmeans_result.warnings)
+        if cfg.method == "kmeans":
+            final_lesion_mask = kmeans_result.refined_kmeans_mask.copy()
+
+    # Safeguard warning: if an unusually high fraction (>85%) of the leaf is
+    # marked as diseased, alert the user to check thresholds/polarity.
+    lesion_pixels = int(np.count_nonzero(final_lesion_mask))
+    lesion_ratio = lesion_pixels / leaf_pixel_count
+    if lesion_ratio > 0.85:
+        warnings.append(
+            f"{lesion_ratio * 100:.1f}% of the leaf was classified as lesion. "
+            "Verify threshold polarity (above/below), try 'and' / 'a_only' combination, "
+            "or switch to Fixed thresholding / K-Means if the leaf is actually healthy."
+        )
+    elif lesion_pixels == 0:
+        warnings.append("No diseased lesion regions were detected inside the leaf mask.")
+
+    return LesionSegmentationResult(
+        lab_image=lab_image,
+        l_channel=l_channel,
+        a_channel=a_channel,
+        b_channel=b_channel,
+        a_mask=a_mask,
+        b_mask=b_mask,
+        a_threshold_used=a_thresh,
+        b_threshold_used=b_thresh,
+        combined_candidate_mask=combined_candidate,
+        fixed_mask=fixed_mask,
+        otsu_mask=otsu_mask,
+        kmeans_result=kmeans_result,
+        final_lesion_mask=final_lesion_mask,
+        method_used=cfg.method,
+        warnings=warnings,
+    )
+
+
+# =============================================================================
+# EXPERIMENTAL COLOR-SPACE SEGMENTATION HELPERS (EXPERIMENT 1: RGB vs HSV vs LAB)
+# =============================================================================
+
+
+def segment_lesions_rgb_experimental(
+    enhanced_bgr: np.ndarray,
+    leaf_mask: np.ndarray,
+    morph_kernel_size: int = 3,
+    min_lesion_area: int = 20,
+) -> np.ndarray:
+    """Experimental RGB baseline for Experiment 1 (Color-Space Comparison).
+
+    Uses the normalized Red-minus-Green difference channel ((R - G + 255) / 2):
+    healthy green leaves have G > R (lower values), while brown and yellow
+    lesions have R >= G (higher values). Otsu thresholding is applied inside
+    leaf_mask, followed by the same morphological refinement used for LAB.
+    """
+    if np.count_nonzero(leaf_mask) == 0:
+        return np.zeros_like(leaf_mask, dtype=np.uint8)
+
+    # OpenCV channel order is B=0, G=1, R=2
+    green = enhanced_bgr[:, :, 1].astype(np.float32)
+    red = enhanced_bgr[:, :, 2].astype(np.float32)
+
+    # Shift R - G from [-255, 255] into [0, 255] uint8 for Otsu thresholding
+    rg_diff = np.clip((red - green + 255.0) / 2.0, 0, 255).astype(np.uint8)
+
+    candidate, _ = compute_otsu_channel_mask(rg_diff, leaf_mask, direction="above")
+    return refine_lesion_mask(
+        candidate,
+        leaf_mask,
+        morph_kernel_size=morph_kernel_size,
+        min_lesion_area=min_lesion_area,
+    )
+
+
+def segment_lesions_hsv_experimental(
+    enhanced_bgr: np.ndarray,
+    leaf_mask: np.ndarray,
+    healthy_hue_min: int = 35,
+    healthy_hue_max: int = 85,
+    morph_kernel_size: int = 3,
+    min_lesion_area: int = 20,
+) -> np.ndarray:
+    """Experimental HSV baseline for Experiment 1 (Color-Space Comparison).
+
+    Flags pixels inside leaf_mask whose Hue falls outside the typical healthy
+    green band [35, 85] (such as yellow chlorosis or brown/reddish necrosis),
+    followed by the same morphological refinement used for LAB.
+    """
+    if np.count_nonzero(leaf_mask) == 0:
+        return np.zeros_like(leaf_mask, dtype=np.uint8)
+
+    hsv = cv2.cvtColor(enhanced_bgr, cv2.COLOR_BGR2HSV)
+    hue = hsv[:, :, 0]
+
+    # Pixels inside the leaf that are NOT in the healthy green hue band
+    non_green = np.where((hue < healthy_hue_min) | (hue > healthy_hue_max), 255, 0).astype(np.uint8)
+    candidate = cv2.bitwise_and(non_green, leaf_mask)
+    return refine_lesion_mask(
+        candidate,
+        leaf_mask,
+        morph_kernel_size=morph_kernel_size,
+        min_lesion_area=min_lesion_area,
+    )

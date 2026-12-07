@@ -1,0 +1,16 @@
+# Core Classical Digital Image Processing & Numerical Computing
+numpy>=1.26.0
+opencv-python>=4.9.0
+scikit-image>=0.22.0
+scikit-learn>=1.4.0
+Pillow>=10.0.0
+
+# Data Handling & Visualization
+pandas>=2.1.0
+matplotlib>=3.8.0
+
+# Interactive Web Dashboard
+streamlit>=1.38.0
+
+# Automated Testing
+pytest>=8.0.0
