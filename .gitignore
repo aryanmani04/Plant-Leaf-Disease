@@ -15,9 +15,10 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
-# Large raw datasets (users download PlantVillage separately)
+# Large raw datasets (users download PlantVillage / PlantDoc separately)
 data/raw/PlantVillage/*
 !data/raw/PlantVillage/.gitkeep
+data/raw/PlantDoc/
 data/processed/*
 !data/processed/.gitkeep
 

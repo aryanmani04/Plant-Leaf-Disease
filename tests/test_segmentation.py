@@ -114,3 +114,33 @@ def test_experimental_rgb_and_hsv_baselines_confined_to_leaf() -> None:
         assert set(np.unique(mask)).issubset({0, 255})
         assert int(np.count_nonzero((mask > 0) & (leaf_mask == 0))) == 0
         assert int(np.count_nonzero(mask)) > 200
+
+
+def test_shadow_suppression_rejects_dark_green_shadow_while_keeping_lesion() -> None:
+    """A dark shadowed green patch on a healthy leaf must NOT be classified as a lesion."""
+    img = np.full((256, 256, 3), (40, 40, 40), dtype=np.uint8)
+    leaf_mask = np.zeros((256, 256), dtype=np.uint8)
+    cv2.ellipse(leaf_mask, (128, 128), (80, 100), 0, 0, 360, 255, cv2.FILLED)
+
+    # Sunlit healthy green leaf
+    img[leaf_mask > 0] = (40, 150, 45)
+    # Cast a heavy dark green shadow over the left half of the leaf (same green hue, 3x darker)
+    shadow_region = (leaf_mask > 0) & (np.indices((256, 256))[1] < 128)
+    img[shadow_region] = (14, 52, 16)
+    # Paint one genuine brown necrotic spot on the right half
+    spot_mask = np.zeros((256, 256), dtype=np.uint8)
+    cv2.circle(spot_mask, (165, 130), 16, 255, cv2.FILLED)
+    img[spot_mask > 0] = (30, 58, 145)
+
+    res = segment_lesions(
+        img,
+        leaf_mask,
+        LesionSegmentationConfig(method="otsu", suppress_shadows=True),
+        raw_bgr=img,
+    )
+
+    # Shadowed left half must have ZERO (or near-zero) false positive lesion pixels
+    shadow_fp = int(np.count_nonzero((res.final_lesion_mask > 0) & shadow_region))
+    spot_tp = int(np.count_nonzero((res.final_lesion_mask > 0) & (spot_mask > 0)))
+    assert shadow_fp == 0
+    assert spot_tp > 500

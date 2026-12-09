@@ -185,6 +185,19 @@ class LesionSegmentationConfig:
     # Minimum connected component area (in pixels) to retain in the final lesion mask
     min_lesion_area: int = 20
 
+    # Shadow & Healthy-Green Suppression (Classical Illumination-Invariant Guard):
+    # In CIE LAB, dark shadows compress a* and b* toward neutral (128), making
+    # shadowed healthy green look less green than sunlit green and tricking Otsu/K-Means.
+    # Enabling this filter uses illumination-invariant HSV Hue and raw brightness (L*)
+    # to prevent shadowed green foliage and deep dark neutral shadows from counting as lesions.
+    suppress_shadows: bool = True
+    shadow_l_threshold: int = 55
+    healthy_green_hue_min: int = 34
+    healthy_green_hue_max: int = 92
+    # Minimum LAB b* value required for Otsu yellow-chlorosis candidates (prevents
+    # warm sunlit green foliage around b*=145..160 from being flagged as yellow disease)
+    min_chlorosis_b: int = 165
+
     def validate(self) -> None:
         """Validate lesion segmentation settings."""
         valid_methods = {"fixed", "otsu", "kmeans"}
@@ -241,6 +254,15 @@ class LesionSegmentationConfig:
 
         if self.min_lesion_area < 0:
             raise ValueError("min_lesion_area cannot be negative.")
+
+        if not (0 <= self.shadow_l_threshold <= 255):
+            raise ValueError(
+                f"shadow_l_threshold must be between 0 and 255 (got {self.shadow_l_threshold})."
+            )
+        if not (0 <= self.healthy_green_hue_min <= self.healthy_green_hue_max <= 179):
+            raise ValueError("Healthy green hue bounds must satisfy 0 <= min <= max <= 179.")
+        if not (0 <= self.min_chlorosis_b <= 255):
+            raise ValueError("min_chlorosis_b must be between 0 and 255.")
 
 
 @dataclass

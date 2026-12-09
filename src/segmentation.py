@@ -104,6 +104,8 @@ class LesionSegmentationResult:
     # Active final binary lesion mask (strictly 0 or 255, strictly inside leaf_mask)
     final_lesion_mask: np.ndarray
     method_used: str
+    # Binary mask of pixels suppressed as healthy green or dark shadows (255 = suppressed)
+    shadow_suppression_mask: np.ndarray | None = None
     warnings: list[str] = field(default_factory=list)
 
 
@@ -590,16 +592,84 @@ def segment_lesions_kmeans(
     )
 
 
+def build_shadow_and_green_suppression_mask(
+    reference_bgr: np.ndarray,
+    lab_image: np.ndarray,
+    config: LesionSegmentationConfig,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build classical shadow- and healthy-green-suppression masks.
+
+    Why shadows falsely trigger LAB lesion detectors:
+    When a healthy green leaf falls into shadow, its brightness L* drops sharply.
+    In CIE LAB space, darker colors mathematically collapse toward the neutral
+    gray axis (a* = 128, b* = 128). As a result, shadowed healthy green moves
+    UPWARD in a* (from ~95 toward ~120) and looks "less green" than sunlit leaf
+    tissue, causing Otsu or K-Means to misclassify shadows as lesions.
+
+    How this classical DIP filter solves it without deep learning:
+    1. Healthy-Green Hue Guard (Illumination-Invariant):
+       In HSV color space, Hue (H) depends only on RGB channel ratios, NOT
+       brightness. Dividing RGB by 3 in a shadow leaves Hue unchanged (still
+       green, H in [34, 92]). Therefore, pixels with green Hue, saturation >= 25,
+       and LAB a* < 126 (still on the green side) are healthy foliage—even in
+       heavy shadow or bright sunlight.
+    2. Deep Neutral Shadow Guard:
+       Very dark pixels in the pre-CLAHE image (L_raw < shadow_l_threshold) with
+       low color saturation (S < 95) and non-reddish a* (<= 131) are neutral dark
+       shadows rather than brown/yellow lesions.
+
+    Returns:
+        (allowed_lesion_mask, suppressed_mask):
+            - allowed_lesion_mask: 255 where a pixel is eligible to be a lesion.
+            - suppressed_mask:     255 where a pixel was rejected as healthy green or shadow.
+    """
+    hsv = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2HSV)
+    raw_lab = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2LAB)
+
+    h_ch, s_ch, _v_ch = cv2.split(hsv)
+    l_raw = raw_lab[:, :, 0]
+    a_ch = lab_image[:, :, 1]
+
+    # Rule 1: Sunlit OR shadowed healthy green leaf tissue
+    is_healthy_green = (
+        (h_ch >= config.healthy_green_hue_min)
+        & (h_ch <= config.healthy_green_hue_max)
+        & (s_ch >= 25)
+        & (a_ch < 126)
+    )
+
+    # Rule 2: Deep dark neutral shadows (low raw brightness, not strongly brown/red)
+    is_dark_shadow = (
+        (l_raw < config.shadow_l_threshold)
+        & (a_ch <= 131)
+        & (s_ch < 95)
+    )
+
+    suppressed_bool = is_healthy_green | is_dark_shadow
+    suppressed_mask = (suppressed_bool.astype(np.uint8)) * 255
+    allowed_mask = ((~suppressed_bool).astype(np.uint8)) * 255
+    return allowed_mask, suppressed_mask
+
+
 def segment_lesions(
     enhanced_bgr: np.ndarray,
     leaf_mask: np.ndarray,
     config: LesionSegmentationConfig | None = None,
     compute_kmeans_comparison: bool = False,
+    raw_bgr: np.ndarray | None = None,
 ) -> LesionSegmentationResult:
     """Run Stage 3 lesion segmentation in CIE LAB color space.
 
     Always preserves intermediate a*, b*, combined, Otsu/Fixed, and K-Means
     masks separately without overwriting earlier results.
+
+    Args:
+        enhanced_bgr: Preprocessed BGR image after LAB L-channel CLAHE.
+        leaf_mask: Binary leaf foreground mask (0 or 255).
+        config: LesionSegmentationConfig parameters.
+        compute_kmeans_comparison: If True, also compute K-Means output alongside Otsu/Fixed.
+        raw_bgr: Optional pre-CLAHE blurred BGR image used by shadow suppression so
+            true shadow brightness (L_raw) is measured before CLAHE brightens shadows.
     """
     cfg = config if config is not None else LesionSegmentationConfig()
     cfg.validate()
@@ -630,8 +700,19 @@ def segment_lesions(
             kmeans_result=None,
             final_lesion_mask=empty.copy(),
             method_used=cfg.method,
+            shadow_suppression_mask=empty.copy(),
             warnings=warnings,
         )
+
+    # Step 2: Optional illumination-invariant shadow & healthy-green suppression mask
+    reference_bgr = raw_bgr if raw_bgr is not None else enhanced_bgr
+    allowed_mask: np.ndarray | None = None
+    shadow_suppression_mask: np.ndarray | None = None
+    if cfg.suppress_shadows:
+        allowed_mask, shadow_suppression_mask = build_shadow_and_green_suppression_mask(
+            reference_bgr, lab_image, cfg
+        )
+        shadow_suppression_mask = cv2.bitwise_and(shadow_suppression_mask, leaf_mask)
 
     # Always compute the channel-based masks (either Otsu or Fixed) so users
     # can inspect individual a* and b* masks in the dashboard.
@@ -647,6 +728,8 @@ def segment_lesions(
             b_channel, leaf_mask, cfg.b_threshold, cfg.b_direction
         )
         combined_candidate = combine_channel_masks(a_mask, b_mask, leaf_mask, cfg.combine_mode)
+        if allowed_mask is not None:
+            combined_candidate = cv2.bitwise_and(combined_candidate, allowed_mask)
         fixed_mask = refine_lesion_mask(
             combined_candidate,
             leaf_mask,
@@ -662,7 +745,15 @@ def segment_lesions(
         b_mask, b_thresh = compute_otsu_channel_mask(
             b_channel, leaf_mask, cfg.b_direction, min_std=cfg.otsu_min_std
         )
+        # When shadow/green suppression is active, ensure b* candidates have genuinely
+        # elevated yellowness (b* > min_chlorosis_b) so sunlit green isn't flagged as chlorosis.
+        if cfg.suppress_shadows and cfg.b_direction == "above":
+            yellow_gate = (b_channel > cfg.min_chlorosis_b).astype(np.uint8) * 255
+            b_mask = cv2.bitwise_and(b_mask, yellow_gate)
+
         combined_candidate = combine_channel_masks(a_mask, b_mask, leaf_mask, cfg.combine_mode)
+        if allowed_mask is not None:
+            combined_candidate = cv2.bitwise_and(combined_candidate, allowed_mask)
         otsu_mask = refine_lesion_mask(
             combined_candidate,
             leaf_mask,
@@ -674,6 +765,14 @@ def segment_lesions(
     # Run K-Means when explicitly selected OR when side-by-side comparison is requested
     if cfg.method == "kmeans" or compute_kmeans_comparison:
         kmeans_result = segment_lesions_kmeans(lab_image, leaf_mask, cfg)
+        if allowed_mask is not None and np.count_nonzero(kmeans_result.raw_kmeans_mask) > 0:
+            filtered_km = cv2.bitwise_and(kmeans_result.raw_kmeans_mask, allowed_mask)
+            kmeans_result.refined_kmeans_mask = refine_lesion_mask(
+                filtered_km,
+                leaf_mask,
+                morph_kernel_size=cfg.morph_kernel_size,
+                min_lesion_area=cfg.min_lesion_area,
+            )
         warnings.extend(kmeans_result.warnings)
         if cfg.method == "kmeans":
             final_lesion_mask = kmeans_result.refined_kmeans_mask.copy()
@@ -706,6 +805,7 @@ def segment_lesions(
         kmeans_result=kmeans_result,
         final_lesion_mask=final_lesion_mask,
         method_used=cfg.method,
+        shadow_suppression_mask=shadow_suppression_mask,
         warnings=warnings,
     )
 

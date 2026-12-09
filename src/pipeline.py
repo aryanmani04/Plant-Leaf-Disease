@@ -163,12 +163,13 @@ def process_image(
         leaf_res = extract_leaf_mask(prep_res.enhanced_bgr, cfg.hsv_leaf)
         warnings.extend(leaf_res.warnings)
 
-        # Stage 3: Lesion Segmentation (CIE LAB Fixed / Otsu / K-Means + Refinement)
+        # Stage 3: Lesion Segmentation (CIE LAB Fixed / Otsu / K-Means + Shadow Suppression + Refinement)
         lesion_res = segment_lesions(
             enhanced_bgr=prep_res.enhanced_bgr,
             leaf_mask=leaf_res.leaf_mask,
             config=cfg.lesion,
             compute_kmeans_comparison=cfg.compute_kmeans_comparison,
+            raw_bgr=prep_res.blurred_bgr,
         )
         warnings.extend(lesion_res.warnings)
 

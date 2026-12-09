@@ -147,6 +147,9 @@ DEFAULT_STATE: dict[str, Any] = {
     "kmeans_manual_clusters": [2],
     "lesion_morph_k": 3,
     "min_lesion_area": 20,
+    "suppress_shadows": True,
+    "shadow_l_threshold": 55,
+    "min_chlorosis_b": 165,
     # Visualization
     "overlay_alpha": 0.40,
     "show_spot_boxes": False,
@@ -221,6 +224,9 @@ def build_config_from_state() -> PipelineConfig:
             kmeans_random_state=42,
             morph_kernel_size=int(st.session_state["lesion_morph_k"]),
             min_lesion_area=int(st.session_state["min_lesion_area"]),
+            suppress_shadows=bool(st.session_state["suppress_shadows"]),
+            shadow_l_threshold=int(st.session_state["shadow_l_threshold"]),
+            min_chlorosis_b=int(st.session_state["min_chlorosis_b"]),
         ),
         quantification=QuantificationConfig(
             min_spot_area=max(1, int(st.session_state["min_lesion_area"])),
@@ -324,6 +330,19 @@ def render_sidebar_controls() -> None:
         )
 
         st.divider()
+        st.checkbox(
+            "Suppress Shadows & Healthy Green",
+            key="suppress_shadows",
+            help="Uses illumination-invariant HSV Hue and raw brightness (L*) to stop dark green shadows and sunlit green foliage from being counted as lesions.",
+        )
+        if st.session_state["suppress_shadows"]:
+            st.slider(
+                "Shadow Brightness Cutoff (L*)",
+                0,
+                120,
+                key="shadow_l_threshold",
+                help="Dark neutral regions below this pre-CLAHE lightness L* are ignored as shadows.",
+            )
         st.slider(
             "Min Lesion Spot Area (px)",
             0,
@@ -361,15 +380,34 @@ def render_severity_indicator(severity_pct: float, severity_grade: str) -> None:
     st.progress(int(round(clamped)))
 
 
+def _discover_local_dataset_folders() -> dict[str, Path]:
+    """Discover ready-to-browse image folders under data/sample_images and data/processed."""
+    folders: dict[str, Path] = {}
+    sample_dir = Path("data/sample_images")
+    if sample_dir.exists():
+        folders["Sample Images (data/sample_images)"] = sample_dir
+
+    processed_root = Path("data/processed")
+    if processed_root.exists():
+        for subdir in sorted(p for p in processed_root.rglob("*") if p.is_dir()):
+            has_images = any(
+                f.is_file() and is_supported_image_file(f) for f in subdir.iterdir()
+            )
+            if has_images:
+                rel_label = str(subdir.relative_to(processed_root)).replace("\\", " / ")
+                folders[f"Dataset: {rel_label}"] = subdir
+    return folders
+
+
 def render_single_analysis_tab() -> None:
     """Tab 1: Home / Single-Image Upload, 5-Stage Visualization, Metrics & Downloads."""
     st.subheader("Single-Image Leaf Lesion Analysis")
     st.write(
-        "Upload a plant leaf photograph (JPG, JPEG, or PNG) or load an illustrative synthetic sample "
+        "Upload a plant leaf photograph (JPG, JPEG, or PNG) or browse the loaded local dataset "
         "to segment visible discolored spots and estimate severity using classical Digital Image Processing."
     )
 
-    col_upload, col_sample = st.columns([2, 1])
+    col_upload, col_sample = st.columns([1.4, 1.6])
     with col_upload:
         uploaded_file = st.file_uploader(
             "Upload a plant leaf image",
@@ -377,18 +415,39 @@ def render_single_analysis_tab() -> None:
             key="single_uploader",
         )
 
+    selected_local_path: Path | None = None
     with col_sample:
-        sample_dir = Path("data/sample_images")
-        sample_files = (
-            sorted(p for p in sample_dir.iterdir() if p.is_file() and is_supported_image_file(p))
-            if sample_dir.exists()
-            else []
+        dataset_folders = _discover_local_dataset_folders()
+        folder_options = ["(None)"] + list(dataset_folders.keys())
+        # Default to PlantDoc Potato Early Blight if loaded, otherwise Sample Images
+        default_idx = 0
+        for idx, opt in enumerate(folder_options):
+            if "Potato leaf early blight" in opt:
+                default_idx = idx
+                break
+        if default_idx == 0 and len(folder_options) > 1:
+            default_idx = 1
+
+        chosen_folder_label = st.selectbox(
+            "Or browse loaded dataset folder",
+            options=folder_options,
+            index=default_idx,
+            help="Includes data/sample_images/ and all loaded PlantDoc / PlantVillage folders under data/processed/.",
         )
-        sample_choice = st.selectbox(
-            "Or load a local sample image",
-            options=["(None)"] + [p.name for p in sample_files],
-            help="Synthetic test fixtures in data/sample_images/ allow instant testing without downloading PlantVillage.",
-        )
+
+        if chosen_folder_label != "(None)":
+            folder_path = dataset_folders[chosen_folder_label]
+            folder_images = sorted(
+                p for p in folder_path.iterdir() if p.is_file() and is_supported_image_file(p)
+            )
+            image_names = [p.name for p in folder_images]
+            if image_names:
+                chosen_image_name = st.selectbox(
+                    f"Select image ({len(image_names)} available)",
+                    options=image_names,
+                    key="local_dataset_image_select",
+                )
+                selected_local_path = folder_path / chosen_image_name
 
     # Determine current candidate image bytes without running the pipeline automatically
     if uploaded_file is not None:
@@ -398,12 +457,11 @@ def render_single_analysis_tab() -> None:
             st.session_state["single_image_name"] = uploaded_file.name
             st.session_state["single_result"] = None
             st.session_state["single_comparison"] = None
-    elif sample_choice != "(None)":
-        sample_path = sample_dir / sample_choice
-        raw_bytes = sample_path.read_bytes()
-        if st.session_state["single_image_name"] != sample_path.name:
-            st.session_state["single_image_bytes"] = raw_bytes
-            st.session_state["single_image_name"] = sample_path.name
+    elif selected_local_path is not None:
+        display_key = f"{selected_local_path.parent.name}/{selected_local_path.name}"
+        if st.session_state["single_image_name"] != display_key:
+            st.session_state["single_image_bytes"] = selected_local_path.read_bytes()
+            st.session_state["single_image_name"] = display_key
             st.session_state["single_result"] = None
             st.session_state["single_comparison"] = None
 
@@ -686,7 +744,7 @@ def render_batch_processing_tab() -> None:
         "Each image is validated independently so one corrupted file will not stop the batch."
     )
 
-    b_col1, b_col2 = st.columns(2)
+    b_col1, b_col2, b_col3 = st.columns(3)
     with b_col1:
         multi_files = st.file_uploader(
             "Upload multiple leaf images",
@@ -699,6 +757,18 @@ def render_batch_processing_tab() -> None:
             "Or upload a ZIP archive containing images",
             type=["zip"],
             key="batch_zip_uploader",
+        )
+    with b_col3:
+        local_folders = _discover_local_dataset_folders()
+        plantdoc_root = Path("data/processed/PlantDoc")
+        batch_folder_options = ["(None)"]
+        if plantdoc_root.exists():
+            batch_folder_options.append("ALL PlantDoc Test Classes")
+        batch_folder_options.extend(local_folders.keys())
+        selected_batch_folder = st.selectbox(
+            "Or select a loaded local dataset folder",
+            options=batch_folder_options,
+            key="batch_local_folder_select",
         )
 
     run_batch = st.button("Run Batch Analysis", type="primary")
@@ -713,9 +783,18 @@ def render_batch_processing_tab() -> None:
                 items_to_process.extend(zip_items)
             except ValueError as exc:
                 st.error(str(exc))
+        if selected_batch_folder == "ALL PlantDoc Test Classes" and plantdoc_root.exists():
+            for p in sorted(plantdoc_root.rglob("*")):
+                if p.is_file() and is_supported_image_file(p):
+                    items_to_process.append((f"{p.parent.name}/{p.name}", p.read_bytes()))
+        elif selected_batch_folder in local_folders:
+            folder_p = local_folders[selected_batch_folder]
+            for p in sorted(folder_p.iterdir()):
+                if p.is_file() and is_supported_image_file(p):
+                    items_to_process.append((p.name, p.read_bytes()))
 
         if not items_to_process:
-            st.warning("Please upload one or more leaf images or a ZIP archive containing images.")
+            st.warning("Please upload images, upload a ZIP archive, or select a loaded dataset folder.")
             return
 
         cfg = build_config_from_state()
@@ -904,6 +983,13 @@ def render_settings_tab() -> None:
             step=0.5,
             key="otsu_min_std",
             help="Skips Otsu on uniform unimodal channels (prevents splitting healthy green leaves in half). Set 0.0 for raw unguarded Otsu.",
+        )
+        st.slider(
+            "Min Yellow Chlorosis b* Value",
+            128,
+            210,
+            key="min_chlorosis_b",
+            help="Minimum LAB b* required when shadow/green suppression is enabled so warm sunlit green is not flagged as yellow chlorosis.",
         )
         st.divider()
         st.markdown("**K-Means Options**")
