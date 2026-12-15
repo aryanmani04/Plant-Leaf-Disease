@@ -81,16 +81,21 @@ class HSVLeafConfig:
     val_min: int = 35
     val_max: int = 255
 
-    # Optional secondary range for brown/reddish necrotic leaf tissue.
-    # Enabling this helps prevent severely browned leaf edges from being
-    # accidentally cut out of the leaf mask.
+    # Optional secondary range for brown/yellow-brown necrotic leaf margins.
+    # Hue starts at 8 (instead of 0) to reduce false matches with pink/red human skin
+    # while still keeping brown diseased tissue along leaf rims.
     use_discolored_range: bool = True
-    discolored_hue_min: int = 0
+    discolored_hue_min: int = 8
     discolored_hue_max: int = 25
     discolored_sat_min: int = 50
     discolored_sat_max: int = 255
     discolored_val_min: int = 35
     discolored_val_max: int = 220
+
+    # Isolate ONE prominent foreground leaf (excludes background soil, hands, and
+    # cluttered surrounding foliage using adjacent-only discolored attachment,
+    # clutter-triggered OpenCV GrabCut, thin-bridge separation, and centrality scoring).
+    isolate_prominent_leaf: bool = True
 
     # Elliptical structuring element size for morphological closing & opening.
     # Default is 7 (creates a 7 x 7 ellipse).

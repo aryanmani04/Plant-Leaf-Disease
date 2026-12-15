@@ -114,17 +114,87 @@ class LesionSegmentationResult:
 # =============================================================================
 
 
+def _refine_cluttered_leaf_with_grabcut(
+    reference_bgr: np.ndarray,
+    opened_mask: np.ndarray,
+    morph_kernel: np.ndarray,
+    min_leaf_area: int,
+) -> np.ndarray:
+    """Use classical OpenCV GrabCut to isolate ONE prominent leaf in cluttered scenes.
+
+    When a photograph has background foliage, soil, or hands touching the image
+    borders, simple HSV thresholding merges the leaf with the background.
+    GrabCut (Gaussian Mixture Models + Min-Cut graph segmentation) separates the
+    single most prominent foreground leaf using:
+    - Outer image border initialized as definite background (GC_BGD)
+    - Interior HSV foliage initialized as probable foreground (GC_PR_FGD)
+    - Center-weighted distance-transform peak initialized as definite foreground (GC_FGD)
+    """
+    height, width = opened_mask.shape[:2]
+    gc_mask = np.full((height, width), cv2.GC_PR_BGD, dtype=np.uint8)
+
+    margin_y, margin_x = int(height * 0.11), int(width * 0.11)
+    gc_mask[:margin_y, :] = cv2.GC_BGD
+    gc_mask[-margin_y:, :] = cv2.GC_BGD
+    gc_mask[:, :margin_x] = cv2.GC_BGD
+    gc_mask[:, -margin_x:] = cv2.GC_BGD
+
+    interior_fg = opened_mask.copy()
+    interior_fg[:margin_y, :] = 0
+    interior_fg[-margin_y:, :] = 0
+    interior_fg[:, :margin_x] = 0
+    interior_fg[:, -margin_x:] = 0
+
+    if int(np.count_nonzero(interior_fg)) < min_leaf_area:
+        return opened_mask
+
+    gc_mask[interior_fg > 0] = cv2.GC_PR_FGD
+
+    # Place definite foreground seed at the thickest, most central part of the leaf
+    dist = cv2.distanceTransform(interior_fg, cv2.DIST_L2, 5)
+    yy, xx = np.mgrid[0:height, 0:width]
+    center_gauss = np.exp(
+        -(((xx - width / 2.0) / (width * 0.30)) ** 2 + ((yy - height / 2.0) / (height * 0.30)) ** 2)
+    )
+    weighted_dist = dist * center_gauss
+    if float(weighted_dist.max()) > 0.0:
+        gc_mask[weighted_dist >= 0.50 * float(weighted_dist.max())] = cv2.GC_FGD
+
+    bgd_model = np.zeros((1, 65), dtype=np.float64)
+    fgd_model = np.zeros((1, 65), dtype=np.float64)
+    try:
+        cv2.grabCut(reference_bgr, gc_mask, None, bgd_model, fgd_model, 4, cv2.GC_INIT_WITH_MASK)
+        gc_fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        # Keep GrabCut confined near foliage-like colors so it cannot bleed into skin or dirt
+        gc_fg = cv2.bitwise_and(gc_fg, cv2.dilate(opened_mask, morph_kernel))
+        gc_fg = cv2.morphologyEx(gc_fg, cv2.MORPH_OPEN, morph_kernel)
+        if int(np.count_nonzero(gc_fg)) >= min_leaf_area:
+            return gc_fg
+    except cv2.error:
+        pass
+    return opened_mask
+
+
 def extract_leaf_mask(
     enhanced_bgr: np.ndarray,
     config: HSVLeafConfig | None = None,
+    raw_bgr: np.ndarray | None = None,
 ) -> LeafSegmentationResult:
-    """Extract a clean binary mask of the COMPLETE leaf from the enhanced BGR image.
+    """Extract a clean binary mask of ONE prominent foreground leaf.
 
     Why we use HSV color space here:
     HSV separates pure color (Hue) from color richness (Saturation) and
     brightness (Value). This makes it much easier to separate plant foliage
     (green, yellow, brown) from gray, white, black, or neutral backgrounds
     than using raw RGB thresholds.
+
+    When `config.isolate_prominent_leaf` is True:
+    - Discolored brown margins are only attached where adjacent to green foliage
+      (so distant brown soil or hands never merge into the leaf).
+    - If heavy background clutter touches >= 22% of the image perimeter,
+      classical OpenCV `cv2.grabCut()` isolates the central foreground leaf.
+    - Thin bridges between touching leaves are separated, and the single most
+      prominent central contour (area weighted by centrality) is selected.
     """
     cfg = config if config is not None else HSVLeafConfig()
     cfg.validate()
@@ -140,10 +210,10 @@ def extract_leaf_mask(
     # cv2.inRange outputs 255 (white) for pixels inside [lower, upper] and 0 (black) otherwise.
     primary_lower = np.array([cfg.hue_min, cfg.sat_min, cfg.val_min], dtype=np.uint8)
     primary_upper = np.array([cfg.hue_max, cfg.sat_max, cfg.val_max], dtype=np.uint8)
-    raw_hsv_mask = cv2.inRange(hsv_image, primary_lower, primary_upper)
+    primary_mask = cv2.inRange(hsv_image, primary_lower, primary_upper)
+    raw_hsv_mask = primary_mask.copy()
 
-    # Optional secondary range for brown/reddish necrotic areas so diseased leaf
-    # borders are retained as part of the complete leaf foreground.
+    # Optional secondary range for brown/yellow-brown necrotic leaf margins.
     if cfg.use_discolored_range:
         discolored_lower = np.array(
             [cfg.discolored_hue_min, cfg.discolored_sat_min, cfg.discolored_val_min],
@@ -154,7 +224,14 @@ def extract_leaf_mask(
             dtype=np.uint8,
         )
         discolored_mask = cv2.inRange(hsv_image, discolored_lower, discolored_upper)
-        # Combine primary and discolored masks using pixel-wise logical OR
+        if cfg.isolate_prominent_leaf and int(np.count_nonzero(primary_mask)) > 0:
+            # Only attach discolored pixels that lie near green foliage so brown soil
+            # or human skin elsewhere in the photo is NOT merged into the leaf mask.
+            near_green = cv2.dilate(
+                primary_mask,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
+            )
+            discolored_mask = cv2.bitwise_and(discolored_mask, near_green)
         raw_hsv_mask = cv2.bitwise_or(raw_hsv_mask, discolored_mask)
 
     # Step 3: Create an elliptical structuring element (default 7 x 7) for morphology.
@@ -174,9 +251,41 @@ def extract_leaf_mask(
     # significantly shrinking the main leaf body.
     opened_mask = cv2.morphologyEx(closed_mask, cv2.MORPH_OPEN, kernel)
 
+    work_mask = opened_mask.copy()
+
+    # Step 4c: Single-prominent-leaf isolation for cluttered / multi-leaf scenes
+    if cfg.isolate_prominent_leaf and int(np.count_nonzero(opened_mask)) >= cfg.min_leaf_area_pixels:
+        # Measure what fraction of the 4 outer image borders contains foliage clutter.
+        # Clean single leaves on plain backgrounds touch < 15% of the border, whereas
+        # cluttered field / hand-held bush photos touch >= 22% of the perimeter.
+        perimeter_pixels = np.concatenate(
+            [opened_mask[0, :], opened_mask[-1, :], opened_mask[:, 0], opened_mask[:, -1]]
+        )
+        border_foliage_fraction = float(np.count_nonzero(perimeter_pixels)) / float(perimeter_pixels.size)
+
+        if border_foliage_fraction >= 0.22:
+            reference_bgr = raw_bgr if raw_bgr is not None else enhanced_bgr
+            work_mask = _refine_cluttered_leaf_with_grabcut(
+                reference_bgr,
+                opened_mask,
+                kernel,
+                cfg.min_leaf_area_pixels,
+            )
+
+        # Break thin bridges between two touching leaves using a 13 x 13 opening
+        # ONLY if it cleanly splits a merged blob into multiple sizable leaves.
+        sep_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+        separated = cv2.morphologyEx(work_mask, cv2.MORPH_OPEN, sep_kernel)
+        orig_c, _ = cv2.findContours(work_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        sep_c, _ = cv2.findContours(separated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        big_orig = [c for c in orig_c if cv2.contourArea(c) >= max(4000, cfg.min_leaf_area_pixels)]
+        big_sep = [c for c in sep_c if cv2.contourArea(c) >= max(4000, cfg.min_leaf_area_pixels)]
+        if len(big_sep) > len(big_orig):
+            work_mask = separated
+
     # Step 5: Find external contours of all foreground blobs.
     # RETR_EXTERNAL retrieves only outer boundaries (ignoring holes inside the leaf).
-    contours, _ = cv2.findContours(opened_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(work_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     leaf_mask = np.zeros((height, width), dtype=np.uint8)
 
     if not contours:
@@ -196,12 +305,27 @@ def extract_leaf_mask(
             warnings=warnings,
         )
 
-    # Sort contours from largest area to smallest area
-    sorted_contours = sorted(contours, key=cv2.contourArea, reverse=True)
+    # Rank candidate contours: when isolate_prominent_leaf is True, score by
+    # (area * centrality) so the prominent leaf near the center of the photo wins
+    # over peripheral background fragments; otherwise use pure largest area.
+    def _contour_priority(contour: np.ndarray) -> float:
+        area = float(cv2.contourArea(contour))
+        if not cfg.isolate_prominent_leaf:
+            return area
+        moments = cv2.moments(contour)
+        if moments["m00"] == 0:
+            return area * 0.3
+        cx = moments["m10"] / moments["m00"]
+        cy = moments["m01"] / moments["m00"]
+        dist_center = float(np.hypot((cx - width / 2.0) / (width / 2.0), (cy - height / 2.0) / (height / 2.0)))
+        center_weight = max(0.30, 1.0 - 0.60 * dist_center)
+        return area * center_weight
+
+    sorted_contours = sorted(contours, key=_contour_priority, reverse=True)
     largest_contour = sorted_contours[0]
     largest_area = int(round(cv2.contourArea(largest_contour)))
 
-    # Check if the largest detected object is too small to be a real leaf
+    # Check if the selected leaf object is too small to be a real leaf
     if largest_area < cfg.min_leaf_area_pixels:
         warnings.append(
             f"Detected foreground region is very small ({largest_area} pixels, "

@@ -159,8 +159,12 @@ def process_image(
         # Stage 1: Validation, 512x512 Resize, Gaussian Blur, LAB CLAHE
         prep_res = preprocess_image(image, cfg.preprocessing)
 
-        # Stage 2: Leaf Foreground Extraction (HSV + Closing/Opening + Largest Contour)
-        leaf_res = extract_leaf_mask(prep_res.enhanced_bgr, cfg.hsv_leaf)
+        # Stage 2: Leaf Foreground Extraction (HSV + Closing/Opening + Prominent Single Leaf)
+        leaf_res = extract_leaf_mask(
+            prep_res.enhanced_bgr,
+            cfg.hsv_leaf,
+            raw_bgr=prep_res.blurred_bgr,
+        )
         warnings.extend(leaf_res.warnings)
 
         # Stage 3: Lesion Segmentation (CIE LAB Fixed / Otsu / K-Means + Shadow Suppression + Refinement)
