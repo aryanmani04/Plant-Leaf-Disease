@@ -85,7 +85,7 @@ class HSVLeafConfig:
     # Hue starts at 8 (instead of 0) to reduce false matches with pink/red human skin
     # while still keeping brown diseased tissue along leaf rims.
     use_discolored_range: bool = True
-    discolored_hue_min: int = 8
+    discolored_hue_min: int = 5
     discolored_hue_max: int = 25
     discolored_sat_min: int = 50
     discolored_sat_max: int = 255
@@ -155,14 +155,14 @@ class LesionSegmentationConfig:
 
     # Fixed threshold values (used directly when method == "fixed")
     # Healthy green foliage typically sits around a* in [80, 108] and b* in [145, 172];
-    # brown necrosis raises a* (> 115) and yellow chlorosis raises b* (> 180) and a*.
-    a_threshold: int = 115
-    b_threshold: int = 180
+    # Brown necrosis raises a* and yellow chlorosis raises b*.
+    a_threshold: int = 108
+    b_threshold: int = 150
 
     # Minimum intra-leaf standard deviation required before applying Otsu thresholding
     # to a channel. Because Otsu assumes a bimodal histogram (healthy + diseased),
     # skipping channels with tiny spread prevents splitting a uniform healthy leaf in half.
-    otsu_min_std: float = 6.5
+    otsu_min_std: float = 3.0
 
     # Threshold direction for each LAB channel: "above" (> thresh) or "below" (< thresh)
     a_direction: str = "above"
@@ -188,7 +188,7 @@ class LesionSegmentationConfig:
     morph_kernel_size: int = 3
 
     # Minimum connected component area (in pixels) to retain in the final lesion mask
-    min_lesion_area: int = 20
+    min_lesion_area: int = 10
 
     # Shadow & Healthy-Green Suppression (Classical Illumination-Invariant Guard):
     # In CIE LAB, dark shadows compress a* and b* toward neutral (128), making
@@ -201,7 +201,7 @@ class LesionSegmentationConfig:
     healthy_green_hue_max: int = 92
     # Minimum LAB b* value required for Otsu yellow-chlorosis candidates (prevents
     # warm sunlit green foliage around b*=145..160 from being flagged as yellow disease)
-    min_chlorosis_b: int = 165
+    min_chlorosis_b: int = 150
 
     def validate(self) -> None:
         """Validate lesion segmentation settings."""
@@ -275,7 +275,7 @@ class QuantificationConfig:
     """Settings for Stage 4: Quantification and Severity Grading."""
 
     # Minimum connected component area (in pixels) to count as an individual spot.
-    min_spot_area: int = 20
+    min_spot_area: int = 10
 
     # Project-defined severity grade thresholds (percentage of leaf area).
     # Healthy:  < 2.0%

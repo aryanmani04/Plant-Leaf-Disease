@@ -8,6 +8,7 @@ import pytest
 
 from src.config import HSVLeafConfig, LesionSegmentationConfig
 from src.segmentation import (
+    compute_otsu_channel_mask,
     extract_leaf_mask,
     segment_lesions,
     segment_lesions_hsv_experimental,
@@ -91,6 +92,45 @@ def test_empty_leaf_mask_returns_empty_lesion_mask_without_error() -> None:
         res = segment_lesions(img, empty_leaf, LesionSegmentationConfig(method=method))
         assert int(np.count_nonzero(res.final_lesion_mask)) == 0
         assert len(res.warnings) > 0
+
+
+def test_low_variation_otsu_detects_tail_without_splitting_uniform_leaf() -> None:
+    """A low-contrast lesion tail should be detectable without detecting noise on uniform tissue."""
+    uniform_channel = np.full((64, 64), 120, dtype=np.uint8)
+    uniform_leaf = np.full((64, 64), 255, dtype=np.uint8)
+    uniform_mask, _ = compute_otsu_channel_mask(
+        uniform_channel,
+        uniform_leaf,
+        direction="above",
+        min_std=3.0,
+    )
+    assert int(np.count_nonzero(uniform_mask)) == 0
+
+    subtle_channel = uniform_channel.copy()
+    subtle_channel[16:48, 16:48] = 127
+    subtle_mask, _ = compute_otsu_channel_mask(
+        subtle_channel,
+        uniform_leaf,
+        direction="above",
+        min_std=3.0,
+    )
+    assert int(np.count_nonzero(subtle_mask)) > 0
+
+
+def test_entirely_brown_leaf_is_still_detected_as_leaf() -> None:
+    """A fully diseased brown leaf must not be rejected merely because it has no green pixels."""
+    img = np.full((256, 256, 3), (40, 40, 40), dtype=np.uint8)
+    leaf_mask = np.zeros((256, 256), dtype=np.uint8)
+    cv2.ellipse(leaf_mask, (128, 128), (75, 100), 0, 0, 360, 255, cv2.FILLED)
+    img[leaf_mask > 0] = (30, 58, 145)
+
+    res = extract_leaf_mask(
+        img,
+        HSVLeafConfig(isolate_prominent_leaf=True, min_leaf_area_pixels=500),
+    )
+
+    assert res.leaf_detected is True
+    assert int(np.count_nonzero(res.leaf_mask)) > 15000
 
 
 def test_kmeans_handles_insufficient_unique_colors_gracefully() -> None:

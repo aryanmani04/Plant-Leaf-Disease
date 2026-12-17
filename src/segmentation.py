@@ -232,6 +232,11 @@ def extract_leaf_mask(
                 cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)),
             )
             discolored_mask = cv2.bitwise_and(discolored_mask, near_green)
+        elif cfg.isolate_prominent_leaf:
+            # An entirely yellow/brown/diseased leaf may have no green pixels left.
+            # Keep the discolored foreground in this case, but morphology and contour
+            # ranking below still require a sufficiently large central object.
+            discolored_mask = discolored_mask.copy()
         raw_hsv_mask = cv2.bitwise_or(raw_hsv_mask, discolored_mask)
 
     # Step 3: Create an elliptical structuring element (default 7 x 7) for morphology.
@@ -410,7 +415,7 @@ def compute_otsu_channel_mask(
     channel: np.ndarray,
     leaf_mask: np.ndarray,
     direction: str = "above",
-    min_std: float = 6.5,
+    min_std: float = 3.0,
 ) -> tuple[np.ndarray, float]:
     """Compute an automatic Otsu threshold strictly over pixels inside leaf_mask.
 
@@ -431,18 +436,36 @@ def compute_otsu_channel_mask(
     if leaf_pixels.size == 0:
         return np.zeros_like(channel, dtype=np.uint8), 0.0
 
-    # If all leaf pixels are identical or nearly uniform (unimodal), skip splitting
-    if int(leaf_pixels.min()) == int(leaf_pixels.max()) or float(np.std(leaf_pixels)) < min_std:
-        return np.zeros_like(channel, dtype=np.uint8), float(np.mean(leaf_pixels))
+    leaf_std = float(np.std(leaf_pixels))
+    leaf_mean = float(np.mean(leaf_pixels))
 
-    # OpenCV's Otsu implementation requires a 2D uint8 array (N x 1 works directly).
-    leaf_column = leaf_pixels.reshape(-1, 1).astype(np.uint8)
-    otsu_thresh, _ = cv2.threshold(
-        leaf_column,
-        0,
-        255,
-        cv2.THRESH_BINARY + cv2.THRESH_OTSU,
-    )
+    # A perfectly uniform leaf has no evidence of lesion contrast and must remain empty.
+    if int(leaf_pixels.min()) == int(leaf_pixels.max()):
+        return np.zeros_like(channel, dtype=np.uint8), leaf_mean
+
+    # Near-uniform leaves can still contain a small, pale lesion.  Instead of
+    # skipping every low-variance histogram, use an adaptive tail cutoff only
+    # when the channel distribution has a real separation from the mean.
+    if leaf_std < min_std:
+        if direction == "above":
+            percentile_value = float(np.percentile(leaf_pixels, 90.0))
+            if percentile_value - leaf_mean < 2.5:
+                return np.zeros_like(channel, dtype=np.uint8), leaf_mean
+            otsu_thresh = percentile_value
+        else:
+            percentile_value = float(np.percentile(leaf_pixels, 10.0))
+            if leaf_mean - percentile_value < 2.5:
+                return np.zeros_like(channel, dtype=np.uint8), leaf_mean
+            otsu_thresh = percentile_value
+    else:
+        # OpenCV's Otsu implementation requires a 2D uint8 array (N x 1 works directly).
+        leaf_column = leaf_pixels.reshape(-1, 1).astype(np.uint8)
+        otsu_thresh, _ = cv2.threshold(
+            leaf_column,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU,
+        )
 
     raw_mask = _apply_directional_threshold(channel, float(otsu_thresh), direction)
     masked = cv2.bitwise_and(raw_mask, leaf_mask)
@@ -505,7 +528,7 @@ def refine_lesion_mask(
     candidate_mask: np.ndarray,
     leaf_mask: np.ndarray,
     morph_kernel_size: int = 3,
-    min_lesion_area: int = 20,
+    min_lesion_area: int = 10,
 ) -> np.ndarray:
     """Refine a candidate lesion mask using morphological opening and area filtering.
 
@@ -666,8 +689,8 @@ def segment_lesions_kmeans(
             c_a = float(stat["mean_a"])
             c_b = float(stat["mean_b"])
 
-            is_necrotic_shift = (c_a >= healthy_a + 12.0) or (c_a >= 128.0)
-            is_chlorotic_shift = (c_b >= healthy_b + 18.0) and (c_a >= healthy_a + 4.0)
+            is_necrotic_shift = (c_a >= healthy_a + 8.0) or (c_a >= 126.0)
+            is_chlorotic_shift = (c_b >= healthy_b + 10.0) and (c_a >= healthy_a + 2.0)
 
             if is_necrotic_shift or is_chlorotic_shift:
                 selected_clusters.append(cid)
@@ -943,7 +966,7 @@ def segment_lesions_rgb_experimental(
     enhanced_bgr: np.ndarray,
     leaf_mask: np.ndarray,
     morph_kernel_size: int = 3,
-    min_lesion_area: int = 20,
+    min_lesion_area: int = 10,
 ) -> np.ndarray:
     """Experimental RGB baseline for Experiment 1 (Color-Space Comparison).
 
@@ -977,7 +1000,7 @@ def segment_lesions_hsv_experimental(
     healthy_hue_min: int = 35,
     healthy_hue_max: int = 85,
     morph_kernel_size: int = 3,
-    min_lesion_area: int = 20,
+    min_lesion_area: int = 10,
 ) -> np.ndarray:
     """Experimental HSV baseline for Experiment 1 (Color-Space Comparison).
 
